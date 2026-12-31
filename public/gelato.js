@@ -195,6 +195,14 @@
         }
         return out.filter(x => x > EPS);
     }
+    /* Index of the short-term pan a staged swap moves into the case: the
+     * fullest one (first of equals). Shared by executeSwap and the freezer's
+     * SWAP marker so the marked pan is the one that actually moves. */
+    function swapSourceIndex(arr) {
+        let best = 0;
+        (arr || []).forEach((x, idx) => { if (x > arr[best] + EPS) best = idx; });
+        return best;
+    }
     /* write helper: set both the pan list and its synced scalar total */
     function setPans(update, loc, arr) {
         update[PAN_FIELD[loc]] = arr;
@@ -296,6 +304,7 @@
         usageDocRef().onSnapshot(d => {
             usageToday = d.exists ? d.data() : {};
             renderUsage();
+            renderOrderQueue();   // refresh today's production cost preview
         }, err => console.error('usage snapshot error', err));
 
         orderDocRef().onSnapshot(d => {
@@ -347,6 +356,7 @@
         if (perPan) perPan.textContent = Math.round(COST_PER_PAN).toLocaleString('en-US');
         renderPricing();
         renderUsage();
+        renderOrderQueue();
         if (statMode) renderStatTable();
     }
 
@@ -1486,7 +1496,7 @@
                         title="Remove from the list without adding stock"
                         aria-label="Remove from order list">✕</button>
                 </div>`;
-            }).join('') + `</div>` + (orderChecked.size
+            }).join('') + `</div>` + orderCostHtml(true) + (orderChecked.size
                 ? `<button type="button" class="g-mob-btn go g-mob-approve-all" data-act="mob-oapprove-all">Approve ${orderChecked.size} to freezer</button>`
                 : '')
             : `<p class="g-empty-note">No flavors queued for production.</p>`;
@@ -1719,9 +1729,9 @@
         if (!items.length) html += `<p class="g-empty-note">No pans stored here.</p>`;
 
         // Short-term pans reserved as the source of a staged swap. Each staged
-        // swap pulls the flavor's SMALLEST short-term pan first (see
-        // executeSwap → pullPans), so a flavor with N staged swaps reserves its
-        // N smallest short-term pans. Long-term is never a swap source.
+        // swap moves the flavor's FULLEST short-term pan whole (see
+        // executeSwap → swapSourceIndex), so a flavor with N staged swaps
+        // reserves its N fullest short-term pans. Long-term is never a swap source.
         const swapAllocCount = {};
         if (loc === 'shortTerm') queue.forEach(q => { swapAllocCount[q.flavorId] = (swapAllocCount[q.flavorId] || 0) + 1; });
 
@@ -1753,13 +1763,13 @@
             }
 
             const tone = freezerTone(f[loc] || 0);
-            // of this flavor's short-term pans, the N smallest are the ones a
-            // staged swap would actually pull (mirrors executeSwap's smallest-
-            // first pull), so only those specific pans get the swap marker
+            // of this flavor's short-term pans, the N fullest are the ones a
+            // staged swap would actually move (mirrors executeSwap), so only
+            // those specific pans get the swap marker
             const swapAlloc = new Set();
             const swapN = swapAllocCount[f.id] || 0;
             if (swapN > 0) {
-                arr.map((amt, idx) => ({ idx, amt })).sort((a, b) => a.amt - b.amt || a.idx - b.idx)
+                arr.map((amt, idx) => ({ idx, amt })).sort((a, b) => b.amt - a.amt || a.idx - b.idx)
                     .slice(0, swapN).forEach(x => swapAlloc.add(x.idx));
             }
             // one chip per physical pan — collapsed shows amount + ✕; clicking amount expands to −/+
@@ -2571,7 +2581,7 @@
                     Approve ${n || 0} to freezer
                 </button>
             </div>`;
-        list.innerHTML = items + master;
+        list.innerHTML = items + orderCostHtml(false) + master;
         list.querySelectorAll('.g-order-done').forEach(box =>
             box.addEventListener('change', () => toggleOrderChecked(Number(box.dataset.i), box.checked)));
         list.querySelectorAll('.g-order-approve[data-i]').forEach(b =>
@@ -2585,6 +2595,37 @@
         list.querySelectorAll('.g-order-down').forEach(b =>
             b.addEventListener('click', () => moveOrderItem(Number(b.dataset.i), Number(b.dataset.i) + 1)));
         attachOrderDrag(list);
+    }
+
+    /* ----- Today's production cost -------------------------------------
+     * Every approved order-queue item is one full pan made today, worth
+     * COST_PER_PAN. The preview adds whatever is checked off but not yet
+     * approved, so you can see today's cost before sending it to the freezer.
+     * "Made today" comes from gelatoUsage/<today>.madePans; the move log is a
+     * fallback for pans approved before that counter existed. */
+    function madeTodayPans() {
+        const today = todayStr();
+        const fromLog = moves.filter(m => m.type === 'intake' && /^Made /.test(m.text || '')
+            && m.at && typeof m.at.toDate === 'function'
+            && m.at.toDate().toLocaleDateString('en-CA') === today).length;
+        return Math.max(r2(usageToday.madePans || 0), fromLog);
+    }
+    function orderCostHtml(compact) {
+        const made = madeTodayPans();
+        const checked = orderQueue.filter(o => orderChecked.has(String(o.flavorId))).length;
+        const pans = n => `${n} pan${n === 1 ? '' : 's'}`;
+        const cell = (label, val, sub, cls) => `
+            <div class="g-order-cost-cell${cls ? ' ' + cls : ''}">
+                <span class="g-order-cost-label">${label}</span>
+                <strong>${val}</strong>
+                <span class="g-order-cost-sub">${sub}</span>
+            </div>`;
+        return `
+            <div class="g-order-cost${compact ? ' is-compact' : ''}" aria-live="polite">
+                ${cell('Made today', money(made * COST_PER_PAN), pans(made))}
+                ${cell('Checked, not approved', '+' + money(checked * COST_PER_PAN), checked ? pans(checked) + ' × ' + money(COST_PER_PAN) : 'check a flavor to preview')}
+                ${cell("Today's cost if approved", money((made + checked) * COST_PER_PAN), pans(made + checked), 'is-total')}
+            </div>`;
     }
 
     /* ----- Order queue ordering ------------------------------------------
@@ -2860,6 +2901,7 @@
             batch.set(orderDocRef(), { items: next }, { merge: true });
             batch.set(orderChecksDocRef(), { checked: [...orderChecked], updatedAt: stamp() });
             await batch.commit();
+            addUsage('madePans', 1);   // drives today's production cost on the order queue
             logMove('intake', `Made ${name} — 1 pan → Short-Term (from order queue)`);
             status(`${name} made: 1.0 pan added to Short-Term.`, true);
             return true;
@@ -2986,63 +3028,71 @@
         await queueDocRef().set({ queue: next }, { merge: true });
     }
 
-    /* Move gelato out of short-term storage and into the target case slot.
+    /* Swap a fresh pan from short-term storage into a case slot.
      *
-     * Two shapes, and the difference matters:
-     *  - different flavor  → the outgoing pan leaves the case and the incoming
-     *                        flavor takes the slot with up to a full pan (1.0).
-     *  - same flavor       → this is a REFILL, so top the existing pan back up
-     *                        to 1.0 instead of swapping it out. Swapping it out
-     *                        would push the fuller case pan back into the
-     *                        freezer and leave the case holding the leftover
-     *                        scrap, which is how a 0.9 pan ended up at 0.3.
+     * A swap moves ONE whole physical pan — the fullest short-term pan of the
+     * incoming flavor — into the case. It never shaves part of a pan off to top
+     * the old one up: that left a "ghost" partial pan in Short-Term (e.g. case at
+     * 0.2, swap pulls 0.8 of a full pan, a 0.2 pan that doesn't exist stays in the
+     * freezer and staff had to empty it by hand).
      *
-     * Either way the amount pulled is capped at what the pan can physically
-     * hold, and pullPans takes the flavor's smallest pans first so partials get
-     * used up before whole ones. */
+     * What happens to what was left in the outgoing case pan:
+     *  - same flavor (refill) → the scraps are used up with the new pan, so they
+     *                           count toward today's usage ("Used the rest").
+     *  - different flavor     → the outgoing pan goes back to Short-Term as its
+     *                           own partial pan instead of silently vanishing.
+     *                           The incoming pan just freed a slot, so this never
+     *                           overfills the freezer. */
     async function executeSwap(i) {
         const q = queue[i];
         if (!q) return;
         const incoming = byId(q.flavorId);
         if (!incoming) { status('Replacement flavor no longer exists.'); return; }
 
-        // the case is fed from short-term only
-        const stock = caseStock(incoming);
-        if (stock <= EPS) {
+        // the case is fed from short-term only, one physical pan at a time
+        const shortArr = pansOf(incoming, 'shortTerm');
+        if (!shortArr.length) {
             status(`${incoming.name} has no short-term stock. Move some up from long-term first.`); return;
         }
+        const pick = swapSourceIndex(shortArr);
+        const take = r2(shortArr[pick]);
+        const restShort = shortArr.filter((_, idx) => idx !== pick);
 
         const outgoing = flavors.find(f => f.casePan === q.pan);
         const isRefill = !!outgoing && outgoing.id === incoming.id;
-        const existingActive = isRefill ? r2(outgoing.active || 0) : 0;
-
-        // never overfill a pan, and never pull more than the freezer holds
-        const room = r2(1 - existingActive);
-        const take = r2(Math.min(room, stock));
-        if (take <= EPS) {
-            status(`${panName(q.pan)} is already full (1.0) — nothing to add.`); return;
+        const leftover = outgoing ? r2(outgoing.active || 0) : 0;
+        if (isRefill && leftover >= take - EPS) {
+            status(`${panName(q.pan)} already has ${leftover} — no fuller ${incoming.name} pan in Short-Term to swap in.`); return;
         }
-        const nextActive = r2(existingActive + take);
 
         const batch = db.batch();
         if (outgoing && !isRefill) {
-            batch.update(doc(outgoing.id), { active: 0, casePan: null, updatedAt: stamp() });
+            const out = { active: 0, casePan: null, updatedAt: stamp() };
+            if (leftover > EPS) setPans(out, 'shortTerm', pansOf(outgoing, 'shortTerm').concat([leftover]));
+            batch.update(doc(outgoing.id), out);
         }
         batch.update(doc(incoming.id), setPans(
-            { active: nextActive, casePan: q.pan, updatedAt: stamp() },
-            'shortTerm', pullPans(pansOf(incoming, 'shortTerm'), take)));
+            { active: take, casePan: q.pan, updatedAt: stamp() },
+            'shortTerm', restShort));
         await batch.commit();
 
         const next = queue.slice();
         next.splice(i, 1);
         await queueDocRef().set({ queue: next }, { merge: true });
         if (isRefill) {
-            logMove('swap', `Refilled ${incoming.name} in Pan ${q.pan} (+${take} from Short-Term — now ${nextActive})`);
-            status(`Refilled ${incoming.name} — now ${nextActive}.`, true);
-            caseActionFx('swap', incoming.name, `Topped up to ${nextActive}`, q.pan);
+            if (leftover > EPS) {
+                addUsage('usedPans', leftover);
+                logMove('empty', `Used the rest of Pan ${q.pan} (${incoming.name}, ${leftover})`);
+            }
+            logMove('swap', `Refilled ${incoming.name} in Pan ${q.pan} (fresh ${take} pan from Short-Term)`);
+            status(`Refilled ${incoming.name} — now ${take}.`, true);
+            caseActionFx('swap', incoming.name, `Fresh pan · now ${take}`, q.pan);
         } else {
+            if (outgoing && leftover > EPS) {
+                logMove('transfer', `${leftover} ${outgoing.name}: Case (Pan ${q.pan}) → Short-Term`);
+            }
             logMove('swap', `Swapped ${incoming.name} into Pan ${q.pan} (${take} from Short-Term)`);
-            status(`Swapped ${incoming.name} into the case.`, true);
+            status(`Swapped ${incoming.name} into the case${outgoing && leftover > EPS ? ` — ${leftover} ${outgoing.name} back to Short-Term` : ''}.`, true);
             caseActionFx('swap', incoming.name, 'Now in the case', q.pan);
         }
     }
@@ -3513,66 +3563,109 @@
     }
 
     // ----- Assign modal (GUI) ---------------------------------------------
+    /* Fill an empty case slot. Source is either this flavor's short-term
+     * storage (pulled from it) or thin air (a brand-new pan; no other stock
+     * changes). Thin air can pick any flavor not already in the case. */
     function openAssignModal(pan) {
-        const choices = flavors.filter(f => !f.isDummy && !f.casePan && caseStock(f) > EPS)
+        const inCase = f => !!f.casePan;
+        const shortChoices = flavors.filter(f => !f.isDummy && !inCase(f) && caseStock(f) > EPS)
             .sort((a, b) => caseStock(b) - caseStock(a));
+        const seen = new Set();
+        const airChoices = [...menuFlavors, ...flavors.filter(f => !f.isDummy && !onMenu(f))]
+            .filter(x => { const f = byId(x.id); if (seen.has(x.id) || (f && (f.isDummy || inCase(f)))) return false; seen.add(x.id); return true; })
+            .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
         const body = document.getElementById('g-modal-body');
         document.getElementById('g-modal-title').textContent = 'Add a flavor to the case';
 
-        if (!choices.length) {
-            body.innerHTML = `<p class="g-empty-note">No flavors have short-term stock yet.
-                The case fills from <strong>short-term</strong> — use <strong>Add Stock</strong> or move some up
-                from long-term, then assign it here.</p>`;
+        if (!shortChoices.length && !airChoices.length) {
+            body.innerHTML = `<p class="g-empty-note">No flavors available to add.</p>`;
             showModal();
             return;
         }
+        const startSrc = shortChoices.length ? 'short' : 'air';
         body.innerHTML = `
-            <label class="g-modal-label">Flavor (from short-term storage)</label>
-            <select id="assign-flavor" class="g-modal-select">
-                ${choices.map(f => `<option value="${f.id}">${esc(f.name)} — Short: ${r2(f.shortTerm)}</option>`).join('')}
+            <label class="g-modal-label">Source</label>
+            <select id="assign-src" class="g-modal-select">
+                ${shortChoices.length ? '<option value="short">Pull from short-term storage</option>' : ''}
+                <option value="air">From thin air (new pan, nothing else changes)</option>
             </select>
+            <label class="g-modal-label">Flavor</label>
+            <select id="assign-flavor" class="g-modal-select"></select>
             <label class="g-modal-label">Fill amount (pans, max 1.0)</label>
-            <input type="number" id="assign-amt" class="g-modal-input" list="amt-presets" value="${defaultAssignAmt(choices[0])}" min="0.1" max="1" step="0.1">
+            <input type="number" id="assign-amt" class="g-modal-input" list="amt-presets" value="1" min="0.1" max="1" step="0.1">
             <p class="g-modal-hint" id="assign-hint"></p>
             <div class="g-modal-actions">
                 <button type="button" class="g-modal-cancel" id="assign-cancel">Cancel</button>
                 <button type="button" class="g-modal-go" id="assign-go">Add to case</button>
             </div>`;
 
+        const src = document.getElementById('assign-src');
         const sel = document.getElementById('assign-flavor');
         const amt = document.getElementById('assign-amt');
         const hint = document.getElementById('assign-hint');
+        src.value = startSrc;
+        const fillFlavors = () => {
+            const list = src.value === 'short' ? shortChoices : airChoices;
+            sel.innerHTML = list.map(f => `<option value="${f.id}">${esc(f.name)}${src.value === 'short' ? ` — Short: ${r2(f.shortTerm)}` : ''}</option>`).join('');
+            updateHint();
+        };
         const updateHint = () => {
             const f = byId(sel.value);
+            if (src.value === 'air') {
+                hint.textContent = 'Adds a new pan straight into the case. Short-term and long-term stay as they are.';
+                amt.value = 1;
+                return;
+            }
             if (!f) { hint.textContent = ''; return; }
             hint.textContent = `${f.name}: ${r2(f.shortTerm)} pan(s) in short-term.`;
             amt.value = defaultAssignAmt(f);
         };
+        src.addEventListener('change', fillFlavors);
         sel.addEventListener('change', updateHint);
-        updateHint();
+        fillFlavors();
 
         document.getElementById('assign-cancel').addEventListener('click', closeModal);
         document.getElementById('assign-go').addEventListener('click', () =>
-            doAssign(pan, sel.value, parseFloat(amt.value)));
+            doAssign(pan, sel.value, parseFloat(amt.value), src.value === 'short'));
         showModal();
     }
 
-    async function doAssign(pan, flavorId, amount) {
+    async function doAssign(pan, flavorId, amount, pullShort = true) {
         const f = byId(flavorId);
-        if (!f) return;
+        if (!flavorId || (pullShort && !f)) return;
         amount = r2(amount);
         if (!(amount > 0) || amount > 1 + EPS) { status('Fill amount must be between 0.1 and 1.0.'); return; }
         if (casePans().length >= CASE_SLOTS) { status(`The case is full (${CASE_SLOTS} pans).`); return; }
-        const stock = caseStock(f);  // case fills from short-term only
-        if (amount > stock + EPS) { status(`Only ${stock} pan(s) of ${f.name} in short-term.`); return; }
+        if (f && f.casePan) { status(`${f.name} is already in the case (Pan ${f.casePan}).`); return; }
 
-        await doc(f.id).update(setPans(
-            { active: amount, casePan: pan, updatedAt: stamp() },
-            'shortTerm', pullPans(pansOf(f, 'shortTerm'), amount)));
+        if (pullShort) {
+            const stock = caseStock(f);
+            if (amount > stock + EPS) { status(`Only ${stock} pan(s) of ${f.name} in short-term.`); return; }
+            await doc(f.id).update(setPans(
+                { active: amount, casePan: pan, updatedAt: stamp() },
+                'shortTerm', pullPans(pansOf(f, 'shortTerm'), amount)));
+        } else if (f) {
+            // thin air: only the case pan changes; freezer stock is left alone
+            await doc(f.id).update({ active: amount, casePan: pan, updatedAt: stamp() });
+        } else {
+            // flavor has no inventory doc yet: create one with only the case pan
+            const m = liveMeta(flavorId);
+            const u = {
+                name: (m && m.name) || '(unnamed)',
+                gelatoImage: (m && (m.gelatoImage || m.imageURL)) || '',
+                imageURL: (m && m.imageURL) || '',
+                active: amount, casePan: pan,
+                updatedAt: stamp()
+            };
+            setPans(u, 'shortTerm', []);
+            setPans(u, 'longTerm', []);
+            await doc(flavorId).set(u, { merge: true });
+        }
         closeModal();
-        logMove('assign', `Added ${f.name} to Pan ${pan} at ${amount} (from Short-Term)`);
-        status(`${f.name} added to the case at ${amount}.`, true);
-        caseActionFx('add', f.name, `Added to the case at ${amount}`, pan);
+        const name = (f && f.name) || nameById(flavorId) || '(unnamed)';
+        logMove('assign', `Added ${name} to Pan ${pan} at ${amount} (${pullShort ? 'from Short-Term' : 'thin air'})`);
+        status(`${name} added to the case at ${amount}.`, true);
+        caseActionFx('add', name, `Added to the case at ${amount}`, pan);
     }
 
     // ----- Freezer assign modal (Long-Term "assign pans" shortcut) --------

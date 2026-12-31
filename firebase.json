@@ -6,6 +6,9 @@
       "firebase.json",
       "**/.*",
       "**/node_modules/**"
+    ],
+    "predeploy": [
+      "node scripts/sync-dvg-engine.js"
     ]
   },
   "firestore": {

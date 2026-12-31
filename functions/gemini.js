@@ -8,8 +8,59 @@
  * ========================================================================= */
 'use strict';
 
-const DEFAULT_MODEL = 'gemini-2.5-flash';
-const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const DEFAULT_MODEL = 'gemini-3.5-flash';   // confirmed on Vertex AI for this project, 2026-11-16
+const FALLBACK_MODELS = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash-001'];
+/* "global" serves every current Gemini model and picks the nearest capacity. */
+const LOCATION = 'global';
+
+/* Project id from the metadata server — on 2nd-gen functions the usual env
+ * vars can be unset, which silently turned the URL into projects/undefined. */
+let cachedProject = null;
+async function projectId() {
+    if (cachedProject) return cachedProject;
+    const env = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT
+        || (process.env.FIREBASE_CONFIG && JSON.parse(process.env.FIREBASE_CONFIG).projectId);
+    if (env) return (cachedProject = env);
+    const res = await fetch('http://metadata.google.internal/computeMetadata/v1/project/project-id',
+        { headers: { 'Metadata-Flavor': 'Google' } });
+    if (!res.ok) throw new Error('metadata project-id ' + res.status);
+    return (cachedProject = (await res.text()).trim());
+}
+
+/* Asks Vertex which Google models exist and returns the text-chat Flash
+ * models, newest first — so a retired or renamed model never takes the chat
+ * down. Cached per instance. */
+let discovered = null;
+async function discoverFlashModels(token, project) {
+    if (discovered) return discovered;
+    const names = [];
+    let page = '';
+    for (let i = 0; i < 5; i++) {
+        const res = await fetch('https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=100'
+            + (page ? '&pageToken=' + encodeURIComponent(page) : ''),
+            { headers: { Authorization: 'Bearer ' + token, 'x-goog-user-project': project } });
+        if (!res.ok) { console.warn('model list', res.status, (await res.text()).slice(0, 200)); break; }
+        const j = await res.json();
+        for (const m of j.publisherModels || []) names.push(String(m.name || '').split('/').pop());
+        page = j.nextPageToken;
+        if (!page) break;
+    }
+    const verOf = n => { const v = n.match(/gemini-(d+(?:.d+)?)/); return v ? parseFloat(v[1]) : 0; };
+    discovered = names
+        .filter(n => /^gemini-.*flash/.test(n) && !/(image|tts|audio|live|embedding|vision|thinking-exp)/.test(n))
+        .sort((a, b) => (verOf(b) - verOf(a)) || (/lite/.test(a) - /lite/.test(b)) || (/preview/.test(a) - /preview/.test(b)));
+    console.log('discovered flash models', discovered.join(', ') || '(none)');
+    return discovered;
+}
+
+/* The function's own service-account token, from the metadata server. */
+async function accessToken() {
+    const res = await fetch(
+        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+        { headers: { 'Metadata-Flavor': 'Google' } });
+    if (!res.ok) throw new Error('metadata token ' + res.status);
+    return (await res.json()).access_token;
+}
 
 /* The whole point of this prompt is to stop the model inventing analysis.
  * It gets pre-computed numbers and is told, explicitly, which of them are
@@ -41,7 +92,7 @@ function systemPrompt(briefing) {
     ].join('\n');
 }
 
-async function ask(apiKey, model, briefing, history, message) {
+async function ask(model, briefing, history, message) {
     const contents = [];
     for (const turn of (history || []).slice(-8)) {
         contents.push({
@@ -51,27 +102,53 @@ async function ask(apiKey, model, briefing, history, message) {
     }
     contents.push({ role: 'user', parts: [{ text: String(message || '') }] });
 
-    const url = `${API_BASE}/${encodeURIComponent(model || DEFAULT_MODEL)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            contents,
-            systemInstruction: { parts: [{ text: systemPrompt(briefing) }] },
-            generationConfig: { temperature: 0.4, maxOutputTokens: 700 }
-        })
+    const body = JSON.stringify({
+        contents,
+        systemInstruction: { parts: [{ text: systemPrompt(briefing) }] },
+        /* Room for the model's internal reasoning as well as the short reply. */
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2048 }
     });
+    const token = await accessToken();
+    const project = await projectId();
+    const host = LOCATION === 'global' ? 'aiplatform.googleapis.com' : `${LOCATION}-aiplatform.googleapis.com`;
+    const tried = [];
+    let first404 = '';
 
-    if (!res.ok) {
-        const detail = await res.text().catch(() => '');
-        throw new Error(`Gemini ${res.status}: ${detail.slice(0, 300)}`);
+    async function attempt(m) {
+        const url = `https://${host}/v1/projects/${project}/locations/${LOCATION}/publishers/google/models/${encodeURIComponent(m)}:generateContent`;
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body
+        });
+        if (res.status === 404) {                      // model not offered — try the next
+            tried.push(m);
+            if (!first404) first404 = (await res.text().catch(() => '')).slice(0, 300);
+            return null;
+        }
+        if (!res.ok) {
+            const detail = await res.text().catch(() => '');
+            throw new Error(`Gemini ${m} ${res.status}: ${detail.slice(0, 300)}`);
+        }
+        const data = await res.json();
+        const parts = data && data.candidates && data.candidates[0]
+            && data.candidates[0].content && data.candidates[0].content.parts;
+        const text = (parts || []).map(p => (p.thought ? '' : p.text || '')).join('').trim();
+        if (!text) throw new Error(`Gemini ${m} returned no text`);
+        return { text, model: m };
     }
-    const data = await res.json();
-    const parts = data && data.candidates && data.candidates[0]
-        && data.candidates[0].content && data.candidates[0].content.parts;
-    const text = (parts || []).map(p => p.text || '').join('').trim();
-    if (!text) throw new Error('Gemini returned no text');
-    return text;
+
+    for (const m of [...new Set([model || DEFAULT_MODEL, ...FALLBACK_MODELS])]) {
+        const out = await attempt(m);
+        if (out) return out;
+    }
+    /* None of the known names exist any more — ask Vertex what does. */
+    for (const m of await discoverFlashModels(token, project)) {
+        if (tried.includes(m)) continue;
+        const out = await attempt(m);
+        if (out) return out;
+    }
+    throw new Error(`No Gemini model available on Vertex AI (project ${project}); tried ${tried.join(', ')}. First 404: ${first404}`);
 }
 
-module.exports = { ask, systemPrompt, DEFAULT_MODEL };
+module.exports = { ask, systemPrompt, DEFAULT_MODEL, FALLBACK_MODELS };

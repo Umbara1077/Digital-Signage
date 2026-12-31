@@ -17,7 +17,6 @@
 
 const { onRequest } = require('firebase-functions/v2/https');
 const { onSchedule } = require('firebase-functions/v2/scheduler');
-const { defineSecret } = require('firebase-functions/params');
 const logger = require('firebase-functions/logger');
 const admin = require('firebase-admin');
 
@@ -29,7 +28,6 @@ const { isAllowed } = require('./allowlist');
 admin.initializeApp();
 const db = admin.firestore();
 
-const GEMINI_API_KEY = defineSecret('GEMINI_API_KEY');
 const REGION = 'us-east4';                 // closest region to Sewell, NJ
 
 const SETTINGS = () => db.collection('gelatoSettings').doc('intelligence');
@@ -92,7 +90,9 @@ async function requireAllowedCaller(req, res) {
 async function rebuildStats() {
     const shop = await shopConfig();
 
-    const snap = await EVENTS().get();
+    /* Only the fields the analytics read: each event also carries a full copy
+     * of the case, and loading all of that blew the 256 MiB limit. */
+    const snap = await EVENTS().select('date', 'type', 'text', 'movement', 'meta').get();
     const events = snap.docs.map(d => d.data());
     const { days } = analytics.buildDailyConsumption(events);
     const dates = Object.keys(days).sort();
@@ -170,7 +170,7 @@ function buildBriefing(stats, liveSnapshot, forecast) {
 
 /* ---- dvgChat ----------------------------------------------------------- */
 exports.dvgChat = onRequest(
-    { region: REGION, secrets: [GEMINI_API_KEY], cors: false, maxInstances: 5 },
+    { region: REGION, cors: false, maxInstances: 5, timeoutSeconds: 300, memory: '1GiB' },
     async (req, res) => {
         applyCors(req, res);
         if (req.method === 'OPTIONS') { res.status(204).send(''); return; }
@@ -184,9 +184,15 @@ exports.dvgChat = onRequest(
             const message = String(body.message || '').slice(0, 2000).trim();
             if (!message) { res.status(400).json({ error: 'Empty message.' }); return; }
 
-            const [statsSnap, settingsSnap] = await Promise.all([STATS().get(), SETTINGS().get()]);
+            let [statsSnap, settingsSnap] = await Promise.all([STATS().get(), SETTINGS().get()]);
+            /* First question ever (or the stats doc was deleted): build it now
+             * rather than making someone call dvgRebuild by hand. */
             if (!statsSnap.exists) {
-                res.json({ reply: 'I have not built the shop statistics yet — run the rebuild once and I will have history to work from.' });
+                await rebuildStats();
+                statsSnap = await STATS().get();
+            }
+            if (!statsSnap.exists) {
+                res.json({ reply: 'There is no gelato movement logged yet, so I have nothing to analyse.' });
                 return;
             }
             const stats = statsSnap.data();
@@ -201,8 +207,9 @@ exports.dvgChat = onRequest(
                 : [];
 
             const briefing = buildBriefing(stats, body.snapshot, stats.forecast);
-            const reply = await gemini.ask(GEMINI_API_KEY.value(), model, briefing, history, message);
-            res.json({ reply });
+            const out = await gemini.ask(model, briefing, history, message);
+            if (out.model !== model) logger.warn(`model ${model} unavailable, answered with ${out.model}`);
+            res.json({ reply: out.text, model: out.model });
         } catch (e) {
             logger.error('dvgChat failed', e);
             res.status(502).json({ error: 'DVG Intelligence could not answer just now.' });
@@ -212,7 +219,7 @@ exports.dvgChat = onRequest(
 
 /* ---- dvgNightly -------------------------------------------------------- */
 exports.dvgNightly = onSchedule(
-    { region: REGION, schedule: '20 3 * * *', timeZone: 'America/New_York', maxInstances: 1 },
+    { region: REGION, schedule: '20 3 * * *', timeZone: 'America/New_York', maxInstances: 1, memory: '1GiB', timeoutSeconds: 540 },
     async () => {
         const out = await rebuildStats();
         logger.info('nightly rebuild', out);
@@ -221,7 +228,7 @@ exports.dvgNightly = onSchedule(
 
 /* ---- dvgRebuild -------------------------------------------------------- */
 exports.dvgRebuild = onRequest(
-    { region: REGION, cors: false, maxInstances: 1, timeoutSeconds: 540 },
+    { region: REGION, cors: false, maxInstances: 1, timeoutSeconds: 540, memory: '1GiB' },
     async (req, res) => {
         applyCors(req, res);
         if (req.method === 'OPTIONS') { res.status(204).send(''); return; }

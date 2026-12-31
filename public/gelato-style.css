@@ -1446,6 +1446,58 @@
     color: var(--muted);
 }
 
+/* today's production cost preview (made today + checked, before Approve) */
+.g-order-cost {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.g-order-cost-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--g-grn-bd-1);
+    border-radius: 12px;
+    background: var(--g-wht-bg-3);
+}
+
+.g-order-cost-cell strong {
+    font-size: 1.05rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.g-order-cost-label,
+.g-order-cost-sub {
+    font-size: .72rem;
+    color: var(--muted);
+}
+
+.g-order-cost-label {
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    font-weight: 700;
+}
+
+.g-order-cost-cell.is-total {
+    border-color: var(--g-grn-bd-1);
+    background: linear-gradient(180deg, var(--g-wht-bg-7), var(--g-wht-bg-3));
+    box-shadow: inset 0 0 0 1px var(--g-grn-bd-1);
+}
+
+.g-order-cost.is-compact {
+    margin: 8px 0;
+}
+
+@media (max-width: 560px) {
+    .g-order-cost {
+        grid-template-columns: 1fr;
+    }
+}
+
 /* reorder affordances — the order queue list IS the make order */
 .g-order-grip {
     flex: 0 0 auto;
